@@ -1,0 +1,2124 @@
+prpr_l10n::tl_file!("settings");
+mod color;
+mod experience;
+mod judgement;
+pub(crate) mod search;
+use color::{ColorAction, ColorPicker};
+use experience::ExperienceList;
+use judgement::JudgementPage;
+
+use super::{BlacklistPage, HistoryPage, NextPage, OffsetPage, Page, SharedState, TransferPage};
+use crate::{
+    dir, get_data, get_data_mut,
+    popup::ChooseButton,
+    save_data,
+    scene::BGM_VOLUME_UPDATED,
+    sync_data,
+    tabs::{Tabs, TitleFn},
+};
+use anyhow::Result;
+use bytesize::ByteSize;
+use inputbox::InputBox;
+use macroquad::prelude::*;
+use once_cell::sync::Lazy;
+use prpr::ui::Dialog;
+use prpr::{
+    core::BOLD_FONT,
+    ext::{open_url, poll_future, semi_white, LocalTask, RectExt, SafeTexture},
+    scene::{request_input, return_input, show_error, show_message, take_input},
+    task::Task,
+    ui::{DRectButton, Scroll, Slider, Ui, PREFER_REDUCED_MOTION, UI_SFX_VOLUME},
+};
+use prpr_l10n::{LanguageIdentifier, LANG_IDENTS, LANG_NAMES};
+use reqwest::Url;
+use serde::Deserialize;
+use std::{borrow::Cow, fs, io, path::PathBuf, sync::atomic::Ordering};
+
+fn item_row_h() -> f32 {
+    crate::hud::param("settings", "row_h", 0.15).clamp(0.1, 0.3)
+}
+const INTERACT_WIDTH: f32 = 0.26;
+
+const UI_PRESETS: [(u32, u32); 6] = [
+    (0x2196f3, 0x2a323c),
+    (0x9c6bff, 0x2e2a3c),
+    (0x22c55e, 0x243029),
+    (0xff7043, 0x3a2a26),
+    (0xf06292, 0x3a2833),
+    (0xb0bec5, 0x263238),
+];
+#[cfg(target_os = "android")]
+const REFRESH_RATES: [u16; 7] = [60, 120, 144, 165, 185, 200, 240];
+#[cfg(target_os = "ios")]
+const REFRESH_RATES: [u16; 2] = [60, 120];
+#[cfg(target_os = "windows")]
+const DESKTOP_FPS_LIMITS: [u16; 10] = [0, 60, 120, 144, 165, 185, 200, 240, 360, 480];
+#[cfg(all(test, target_os = "windows"))]
+mod qa;
+
+fn ui_preset_name(i: usize) -> String {
+    match i {
+        0 => tl!("theme-blue"),
+        1 => tl!("theme-violet"),
+        2 => tl!("theme-emerald"),
+        3 => tl!("theme-sunset"),
+        4 => tl!("theme-rose"),
+        _ => tl!("theme-graphite"),
+    }
+    .into_owned()
+}
+
+struct NameList(String);
+impl<'de> Deserialize<'de> for NameList {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = Vec::<String>::deserialize(deserializer)?;
+        Ok(Self(s.join(", ")))
+    }
+}
+
+#[derive(Deserialize)]
+struct LocalizationListRaw {
+    #[serde(rename = "en-US")]
+    en_us: NameList,
+    #[serde(rename = "fr-FR")]
+    fr_fr: NameList,
+    #[serde(rename = "de-DE")]
+    de_de: NameList,
+    #[serde(rename = "id-ID")]
+    id_id: NameList,
+    #[serde(rename = "ja-JP")]
+    ja_jp: NameList,
+    #[serde(rename = "ko-KR")]
+    ko_kr: NameList,
+    #[serde(rename = "pl-PL")]
+    pl_pl: NameList,
+    #[serde(rename = "pt-BR")]
+    pt_br: NameList,
+    #[serde(rename = "ru-RU")]
+    ru_ru: NameList,
+    #[serde(rename = "th-TH")]
+    th_th: NameList,
+    #[serde(rename = "zh-TW")]
+    zh_tw: NameList,
+    #[serde(rename = "tr-TR")]
+    tr_tr: NameList,
+    #[serde(rename = "vi-VN")]
+    vi_vn: NameList,
+}
+
+struct LocalizationList(String);
+impl<'de> Deserialize<'de> for LocalizationList {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = LocalizationListRaw::deserialize(deserializer)?;
+        Ok(Self(format!(
+            "\
+English (en-US)\n{}\n
+French (fr-FR)\n{}\n
+German (de-DE)\n{}\n
+Indonesian (id-ID)\n{}\n
+Japanese (ja-JP)\n{}\n
+Korean (ko-KR)\n{}\n
+Polish (pl-PL)\n{}\n
+Portuguese (pt-BR)\n{}\n
+Russian (ru-RU)\n{}\n
+Thai (th-TH)\n{}\n
+Traditional Chinese (zh-TW)\n{}\n
+Turkish (tr-TR)\n{}\n
+Vietnamese (vi-VN)\n{}",
+            raw.en_us.0,
+            raw.fr_fr.0,
+            raw.de_de.0,
+            raw.id_id.0,
+            raw.ja_jp.0,
+            raw.ko_kr.0,
+            raw.pl_pl.0,
+            raw.pt_br.0,
+            raw.ru_ru.0,
+            raw.th_th.0,
+            raw.zh_tw.0,
+            raw.tr_tr.0,
+            raw.vi_vn.0
+        )))
+    }
+}
+
+#[derive(Deserialize)]
+struct StaffList {
+    development: NameList,
+    operations: NameList,
+    documentation: NameList,
+    art: NameList,
+    music: NameList,
+    audio: NameList,
+    community: NameList,
+    revision: NameList,
+    localization: LocalizationList,
+}
+
+static STAFF_LIST: Lazy<StaffList> = Lazy::new(|| {
+    let data = include_str!("../../staff.yml");
+    serde_yaml::from_str(data).unwrap()
+});
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SettingListType {
+    General,
+    Audio,
+    Chart,
+    Debug,
+    Experience,
+    About,
+}
+
+pub struct SettingsPage {
+    list_general: GeneralList,
+    list_audio: AudioList,
+    list_chart: ChartList,
+    list_debug: DebugList,
+    list_experience: ExperienceList,
+
+    tabs: Tabs<SettingListType>,
+
+    scroll: Scroll,
+    save_time: f32,
+
+    icon: SafeTexture,
+    search: search::Search,
+}
+
+impl SettingsPage {
+    const SAVE_TIME: f32 = 0.5;
+
+    pub fn new(icon: SafeTexture, icon_lang: SafeTexture, search_icon: SafeTexture, close_icon: SafeTexture) -> Self {
+        Self {
+            search: search::Search::new(search_icon, close_icon),
+            list_general: GeneralList::new(icon_lang),
+            list_audio: AudioList::new(),
+            list_chart: ChartList::new(),
+            list_debug: DebugList::new(),
+            list_experience: ExperienceList::new(),
+
+            tabs: Tabs::new([
+                (SettingListType::General, || tl!("general")),
+                (SettingListType::Audio, || tl!("audio")),
+                (SettingListType::Chart, || tl!("chart")),
+                (SettingListType::Debug, || tl!("debug")),
+                (SettingListType::Experience, || tl!("experience")),
+                (SettingListType::About, || tl!("about")),
+            ] as [(SettingListType, TitleFn); 6]),
+
+            scroll: Scroll::new(),
+            save_time: f32::INFINITY,
+
+            icon,
+        }
+    }
+}
+
+impl Page for SettingsPage {
+    fn label(&self) -> Cow<'static, str> {
+        tl!("label")
+    }
+
+    fn exit(&mut self) -> Result<()> {
+        BGM_VOLUME_UPDATED.store(true, Ordering::Relaxed);
+        if self.save_time.is_finite() {
+            save_data()?;
+        }
+        Ok(())
+    }
+
+    fn touch(&mut self, touch: &Touch, s: &mut SharedState) -> Result<bool> {
+        let t = s.t;
+        let (consumed, tab) = self.search.touch(touch, t);
+        if let Some(tab) = tab {
+            self.tabs.goto(s.rt, tab);
+            self.list_debug.section_open = [true; 3];
+            self.scroll.y_scroller.reset();
+        }
+        if consumed {
+            return Ok(true);
+        }
+        if self.search.active() {
+            return Ok(self.scroll.touch(touch, t));
+        }
+        if match self.tabs.selected() {
+            SettingListType::General => self.list_general.top_touch(touch, t),
+            SettingListType::Audio => self.list_audio.top_touch(touch, t),
+            SettingListType::Chart => self.list_chart.top_touch(touch, t),
+            SettingListType::Debug => self.list_debug.top_touch(touch, t),
+            SettingListType::Experience => self.list_experience.top_touch(touch, t),
+            SettingListType::About => false,
+        } {
+            return Ok(true);
+        }
+
+        if self.tabs.touch(touch, s.rt) {
+            self.search.target = None;
+            return Ok(true);
+        }
+
+        if self.scroll.touch(touch, t) {
+            return Ok(true);
+        }
+        if let Some(p) = match self.tabs.selected() {
+            SettingListType::General => self.list_general.touch(touch, t)?,
+            SettingListType::Audio => self.list_audio.touch(touch, t)?,
+            SettingListType::Chart => self.list_chart.touch(touch, t)?,
+            SettingListType::Debug => self.list_debug.touch(touch, t)?,
+            SettingListType::Experience => self.list_experience.touch(touch, t)?,
+            SettingListType::About => None,
+        } {
+            if p {
+                self.save_time = t;
+            }
+            self.scroll.y_scroller.halt();
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn update(&mut self, s: &mut SharedState) -> Result<()> {
+        let t = s.t;
+        if self.search.update() {
+            self.scroll.y_scroller.reset();
+        }
+        if self.tabs.changed() {
+            self.scroll.y_scroller.reset();
+        }
+        let changed = match self.tabs.selected() {
+            SettingListType::General => self.list_general.update(t)?,
+            SettingListType::Audio => self.list_audio.update(t)?,
+            SettingListType::Chart => self.list_chart.update(t)?,
+            SettingListType::Debug => self.list_debug.update(t)?,
+            SettingListType::Experience => self.list_experience.update(t)?,
+            SettingListType::About => false,
+        };
+        self.scroll.update(t);
+        if changed {
+            self.save_time = t;
+        }
+        if t > self.save_time + Self::SAVE_TIME {
+            save_data()?;
+            self.save_time = f32::INFINITY;
+        }
+        Ok(())
+    }
+
+    fn render(&mut self, ui: &mut Ui, s: &mut SharedState) -> Result<()> {
+        let t = s.t;
+        let rt = s.rt;
+
+        s.fader.render(ui, s.t, |ui| {
+            let r = ui.content_rect();
+            self.search.bar(ui, r.right(), t);
+            self.tabs.render(ui, rt, r, |ui, item| {
+
+                const SLOT_LIST: crate::hud::SlotDef = crate::hud::SlotDef::centered("list", [0., 0., 1.65, 1.1], crate::hud::Cap(true, true, true));
+                let r = if crate::hud::has("settings", "list") {
+                    crate::hud::slot(ui, "settings", SLOT_LIST)
+                } else {
+                    let r0 = r.feather(-0.01);
+                    crate::hud::register("settings", SLOT_LIST, r0);
+                    r0
+                };
+                self.scroll.size((r.w, r.h));
+                ui.scope(|ui| {
+                    ui.dx(r.x);
+                    ui.dy(r.y);
+                    search::FOCUS.with(|f| {
+                        let mut f = f.borrow_mut();
+                        f.0 = self.search.target.clone();
+                        f.1 = None;
+                    });
+                    self.scroll.render(ui, |ui| {
+                        if self.search.active() {
+                            self.search.render(ui, r)
+                        } else {
+                            match item {
+                                SettingListType::General => self.list_general.render(ui, r, t),
+                                SettingListType::Audio => self.list_audio.render(ui, r, t),
+                                SettingListType::Chart => self.list_chart.render(ui, r, t),
+                                SettingListType::Debug => self.list_debug.render(ui, r, t),
+                                SettingListType::Experience => self.list_experience.render(ui, r, t),
+                                SettingListType::About => render_about(ui, r, &self.icon),
+                            }
+                        }
+                    });
+                    search::FOCUS.with(|f| {
+                        let mut f = f.borrow_mut();
+                        if let Some(y) = f.1.take() {
+                            self.scroll.y_scroller.offset += y - r.y - 0.025;
+                            self.search.target = None;
+                        }
+                        f.0 = None;
+                    });
+                });
+
+                Ok(())
+            })
+        })?;
+
+        if *self.tabs.selected() == SettingListType::Debug {
+            self.list_debug.render_top(ui, t);
+        }
+        if *self.tabs.selected() == SettingListType::Experience {
+            self.list_experience.render_top(ui, t);
+        }
+
+        Ok(())
+    }
+
+    fn on_back_pressed(&mut self, _s: &mut SharedState) -> bool {
+        if self.search.cancel() {
+            return true;
+        }
+        match self.tabs.selected() {
+            SettingListType::Debug => self.list_debug.picker.take().is_some(),
+            SettingListType::Experience => self.list_experience.close_editor(),
+            _ => false,
+        }
+    }
+
+    fn next_page(&mut self) -> NextPage {
+        self.next_page_inner()
+    }
+}
+
+impl SettingsPage {
+    fn next_page_inner(&mut self) -> NextPage {
+        if matches!(self.tabs.selected(), SettingListType::General) {
+            return self.list_general.next_page().unwrap_or_default();
+        }
+        if matches!(self.tabs.selected(), SettingListType::Audio) {
+            return self.list_audio.next_page().unwrap_or_default();
+        }
+        if matches!(self.tabs.selected(), SettingListType::Chart) {
+            return self.list_chart.next_page().unwrap_or_default();
+        }
+        if matches!(self.tabs.selected(), SettingListType::Debug) {
+            return self.list_debug.next_page.take().unwrap_or_default();
+        }
+        NextPage::None
+    }
+}
+
+fn render_about(ui: &mut Ui, mut r: Rect, icon: &SafeTexture) -> (f32, f32) {
+    r.x = 0.;
+    r.y = 0.;
+    let ow = r.w;
+    let r = r.feather(-0.02);
+
+    let ct = r.center();
+    let s = 0.1;
+    let ir = Rect::new(ct.x - s, r.y + 0.05, s * 2., s * 2.);
+    ui.fill_path(&ir.rounded(0.02), (**icon, ir));
+
+    let staff = &*STAFF_LIST;
+    let text = tl!(
+        "about-content",
+        "version" => format!("{} ({})", crate::PRO_VERSION, env!("GIT_HASH")),
+
+        "development" => &staff.development.0,
+        "operations" => &staff.operations.0,
+        "documentation" => &staff.documentation.0,
+        "art" => &staff.art.0,
+        "music" => &staff.music.0,
+        "audio" => &staff.audio.0,
+        "community" => &staff.community.0,
+        "revision" => &staff.revision.0,
+        "localization" => &staff.localization.0
+    );
+    let (first, text) = text.split_once('\n').unwrap();
+    let tr = ui
+        .text(first)
+        .pos(ct.x, ir.bottom() + 0.03)
+        .anchor(0.5, 0.)
+        .size(0.6)
+        .draw_using(&BOLD_FONT);
+
+    let r = ui
+        .text(text.trim())
+        .pos(r.x, tr.bottom() + 0.06)
+        .size(0.55)
+        .multiline()
+        .max_width(r.w)
+        .h_center()
+        .draw();
+
+    (ow, r.bottom() + 0.09)
+}
+
+fn render_title<'a>(ui: &mut Ui, title: impl Into<Cow<'a, str>>, subtitle: Option<Cow<'a, str>>) -> f32 {
+    let title: Cow<'a, str> = title.into();
+    search::focus(ui, &title);
+    const TITLE_SIZE: f32 = 0.6;
+    const SUBTITLE_SIZE: f32 = 0.35;
+    const LEFT: f32 = 0.06;
+    const PAD: f32 = 0.01;
+    const SUB_MAX_WIDTH: f32 = 1.2;
+    if let Some(subtitle) = subtitle {
+        let title = title.into();
+        let r1 = ui
+            .text(Cow::clone(&title))
+            .no_baseline()
+            .size(TITLE_SIZE)
+            .max_width(SUB_MAX_WIDTH)
+            .measure();
+        let r2 = ui
+            .text(Cow::clone(&subtitle))
+            .size(SUBTITLE_SIZE)
+            .max_width(SUB_MAX_WIDTH)
+            .no_baseline()
+            .measure();
+        let h = r1.h + PAD + r2.h;
+        let r1 = ui
+            .text(subtitle)
+            .pos(LEFT, (item_row_h() + h) / 2.)
+            .anchor(0., 1.)
+            .no_baseline()
+            .size(SUBTITLE_SIZE)
+            .max_width(SUB_MAX_WIDTH)
+            .color(semi_white(0.6))
+            .draw()
+            .right();
+        let r2 = ui
+            .text(title)
+            .pos(LEFT, (item_row_h() - h) / 2.)
+            .no_baseline()
+            .size(TITLE_SIZE)
+            .max_width(SUB_MAX_WIDTH)
+            .draw()
+            .right();
+        r1.max(r2)
+    } else {
+        ui.text(title)
+            .pos(LEFT, item_row_h() / 2.)
+            .anchor(0., 0.5)
+            .no_baseline()
+            .size(TITLE_SIZE)
+            .draw()
+            .right()
+    }
+}
+
+#[inline]
+fn render_switch(ui: &mut Ui, r: Rect, t: f32, btn: &mut DRectButton, on: bool) {
+    btn.render_text(ui, r, t, if on { ttl!("switch-on") } else { ttl!("switch-off") }, 0.5, on);
+}
+
+#[inline]
+fn right_rect(w: f32) -> Rect {
+    let rh = item_row_h() * 2. / 3.;
+    Rect::new(w - 0.3, (item_row_h() - rh) / 2., INTERACT_WIDTH, rh)
+}
+
+fn confirm_reset_settings() {
+    Dialog::plain(tl!("reset-settings-title"), tl!("reset-settings-text").into_owned())
+        .buttons(vec![tl!("reset-settings-cancel").into_owned(), tl!("reset-settings-confirm").into_owned()])
+        .listener(|_dialog, pos| {
+            if pos == 1 {
+                reset_all_settings();
+            }
+            false
+        })
+        .show();
+}
+
+fn reset_all_settings() {
+    let defaults = crate::data::Data::default();
+    {
+        let data = get_data_mut();
+        data.config = defaults.config;
+        data.judge_preset_id = None;
+
+        data.language = None;
+        data.prefer_reduced_motion = defaults.prefer_reduced_motion;
+        data.accept_invalid_cert = defaults.accept_invalid_cert;
+        data.enable_anys = defaults.enable_anys;
+        data.anys_gateway = defaults.anys_gateway;
+    }
+
+    {
+        let data = get_data();
+        PREFER_REDUCED_MOTION.store(data.prefer_reduced_motion, Ordering::Relaxed);
+        prpr::ui::SHOW_FPS.store(data.config.show_fps, Ordering::Relaxed);
+        UI_SFX_VOLUME.store(data.config.volume_sfx.to_bits(), Ordering::Relaxed);
+        data.config.apply_ui_colors();
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    if let Err(err) = crate::set_refresh_rate(get_data().config.preferred_refresh_rate) {
+        show_error(err);
+    }
+    BGM_VOLUME_UPDATED.store(true, Ordering::Relaxed);
+    sync_data();
+    let _ = save_data();
+    show_message(tl!("reset-settings-done")).ok();
+}
+
+#[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))]
+fn request_mobile_file(id: &'static str) {
+    prpr::scene::request_file(id);
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
+fn request_mobile_file(_id: &'static str) {}
+
+#[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
+fn pick_image(title: &str) -> Option<std::path::PathBuf> {
+    rfd::FileDialog::new()
+        .set_title(title)
+        .add_filter("image", &["png", "jpg", "jpeg", "webp", "bmp"])
+        .pick_file()
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
+fn pick_audio(title: &str) -> Option<std::path::PathBuf> {
+    rfd::FileDialog::new()
+        .set_title(title)
+        .add_filter("audio", &["mp3", "ogg", "wav", "flac", "m4a", "aac"])
+        .pick_file()
+}
+
+struct GeneralList {
+    icon_lang: SafeTexture,
+
+    lang_btn: ChooseButton,
+
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), not(target_env = "ohos")))]
+    fullscreen_btn: DRectButton,
+
+
+    app_icon_btn: DRectButton,
+    app_icon_reset_btn: DRectButton,
+
+    app_bg_btn: DRectButton,
+    app_bg_reset_btn: DRectButton,
+
+    app_bgm_btn: DRectButton,
+    app_bgm_reset_btn: DRectButton,
+
+    appearance_import_btn: DRectButton,
+    appearance_reset_btn: DRectButton,
+    font_btn: DRectButton,
+    font_reset_btn: DRectButton,
+
+    has_custom_font: bool,
+
+    theme_btn: ChooseButton,
+
+    theme_lang: Option<String>,
+    cache_btn: DRectButton,
+    offline_btn: DRectButton,
+    server_status_btn: DRectButton,
+
+    api_url_btn: DRectButton,
+
+    web_url_btn: DRectButton,
+
+    status_url_btn: DRectButton,
+    #[cfg(not(target_env = "ohos"))]
+    lowq_btn: DRectButton,
+    prefer_reduced_motion_btn: DRectButton,
+    insecure_btn: DRectButton,
+    enable_anys_btn: DRectButton,
+    anys_gateway_btn: DRectButton,
+
+    blacklist_btn: DRectButton,
+
+    hud_btn: DRectButton,
+
+    transfer_btn: DRectButton,
+
+    backup_btn: DRectButton,
+    plugins_btn: DRectButton,
+
+    reset_settings_btn: DRectButton,
+    next_page: Option<NextPage>,
+
+    cache_size: Option<u64>,
+    cache_task: Option<Task<Result<u64>>>,
+}
+
+impl GeneralList {
+    pub fn new(icon_lang: SafeTexture) -> Self {
+        let mut this = Self {
+            icon_lang,
+
+            lang_btn: ChooseButton::new()
+                .with_options(LANG_NAMES.iter().map(|s| s.to_string()).collect())
+                .with_selected(
+                    get_data()
+                        .language
+                        .as_ref()
+                        .and_then(|it| it.parse::<LanguageIdentifier>().ok())
+                        .and_then(|ident| LANG_IDENTS.iter().position(|it| *it == ident))
+                        .unwrap_or_default(),
+                ),
+
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), not(target_env = "ohos")))]
+            fullscreen_btn: DRectButton::new(),
+
+            app_icon_btn: DRectButton::new(),
+            app_icon_reset_btn: DRectButton::new(),
+            app_bg_btn: DRectButton::new(),
+            app_bg_reset_btn: DRectButton::new(),
+            app_bgm_btn: DRectButton::new(),
+            app_bgm_reset_btn: DRectButton::new(),
+            appearance_import_btn: DRectButton::new(),
+            appearance_reset_btn: DRectButton::new(),
+            font_btn: DRectButton::new(),
+            font_reset_btn: DRectButton::new(),
+            has_custom_font: dir::custom_font_path().map(|it| PathBuf::from(it).exists()).unwrap_or(false),
+            theme_btn: {
+
+                let cur = u32::from_str_radix(get_data().config.ui_accent.trim_start_matches('#'), 16).ok();
+                let idx = UI_PRESETS.iter().position(|it| Some(it.0) == cur).unwrap_or(0);
+                ChooseButton::new()
+                    .with_options((0..UI_PRESETS.len()).map(ui_preset_name).collect())
+                    .with_selected(idx)
+            },
+            theme_lang: None,
+            cache_btn: DRectButton::new(),
+            offline_btn: DRectButton::new(),
+            server_status_btn: DRectButton::new(),
+            api_url_btn: DRectButton::new(),
+            web_url_btn: DRectButton::new(),
+            status_url_btn: DRectButton::new(),
+            #[cfg(not(target_env = "ohos"))]
+            lowq_btn: DRectButton::new(),
+            prefer_reduced_motion_btn: DRectButton::new(),
+            insecure_btn: DRectButton::new(),
+            enable_anys_btn: DRectButton::new(),
+            anys_gateway_btn: DRectButton::new(),
+            blacklist_btn: DRectButton::new(),
+            hud_btn: DRectButton::new(),
+            transfer_btn: DRectButton::new(),
+            backup_btn: DRectButton::new(),
+            plugins_btn: DRectButton::new(),
+            reset_settings_btn: DRectButton::new(),
+            next_page: None,
+
+            cache_size: None,
+            cache_task: None,
+        };
+        let _ = this.update_cache_size();
+        this
+    }
+
+    pub fn top_touch(&mut self, touch: &Touch, t: f32) -> bool {
+        if self.lang_btn.top_touch(touch, t) {
+            return true;
+        }
+        if self.theme_btn.top_touch(touch, t) {
+            return true;
+        }
+        false
+    }
+
+    pub fn next_page(&mut self) -> Option<NextPage> {
+        self.next_page.take()
+    }
+
+    fn dir_size(path: impl Into<PathBuf>) -> io::Result<u64> {
+        fn inner(mut dir: fs::ReadDir) -> io::Result<u64> {
+            dir.try_fold(0, |acc, file| {
+                let file = file?;
+                let size = match file.metadata()? {
+                    data if data.is_dir() => inner(fs::read_dir(file.path())?)?,
+                    data => data.len(),
+                };
+                Ok(acc + size)
+            })
+        }
+
+        inner(fs::read_dir(path.into())?)
+    }
+
+    fn update_cache_size(&mut self) -> Result<()> {
+        self.cache_size = None;
+
+        let cache_dir = dir::cache()?;
+        self.cache_task = Some(Task::new(async { Ok(Self::dir_size(cache_dir)?) }));
+        Ok(())
+    }
+
+    pub fn touch(&mut self, touch: &Touch, t: f32) -> Result<Option<bool>> {
+        let data = get_data_mut();
+        let config = &mut data.config;
+        if self.lang_btn.touch(touch, t) {
+            return Ok(Some(false));
+        }
+
+
+        if self.app_icon_btn.touch(touch, t) {
+            #[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
+            if let Some(path) = pick_image(&tl!("item-app-icon")) {
+                match dir::import_appearance("icon", &path) {
+                    Ok(()) => {
+                        show_message(tl!("item-app-icon-imported")).ok();
+                    }
+                    Err(err) => show_error(err),
+                }
+            }
+            request_mobile_file("icon_import");
+            return Ok(Some(true));
+        }
+        if self.app_icon_reset_btn.touch(touch, t) {
+            match dir::clear_appearance("icon") {
+                Ok(_) => {
+                    show_message(tl!("item-app-icon-reset-done")).ok();
+                }
+                Err(err) => show_error(err),
+            }
+            return Ok(Some(true));
+        }
+
+        if self.app_bg_btn.touch(touch, t) {
+            #[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
+            if let Some(path) = pick_image(&tl!("item-app-bg")) {
+                match dir::import_appearance("background", &path) {
+                    Ok(()) => {
+                        crate::scene::BACKGROUND_UPDATED.store(true, Ordering::Relaxed);
+                        show_message(tl!("item-app-bg-imported")).ok();
+                    }
+                    Err(err) => show_error(err),
+                }
+            }
+            request_mobile_file("background_import");
+            return Ok(Some(true));
+        }
+        if self.app_bg_reset_btn.touch(touch, t) {
+            match dir::clear_appearance("background") {
+                Ok(_) => {
+                    crate::scene::BACKGROUND_UPDATED.store(true, Ordering::Relaxed);
+                    show_message(tl!("item-app-bg-reset-done")).ok();
+                }
+                Err(err) => show_error(err),
+            }
+            return Ok(Some(true));
+        }
+
+        if self.app_bgm_btn.touch(touch, t) {
+            #[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
+            if let Some(path) = pick_audio(&tl!("item-app-bgm")) {
+                match dir::import_appearance_audio("bgm", &path) {
+                    Ok(()) => {
+                        crate::scene::BGM_UPDATED.store(true, Ordering::Relaxed);
+                        show_message(tl!("item-app-bgm-imported")).ok();
+                    }
+                    Err(err) => show_error(err),
+                }
+            }
+            request_mobile_file("bgm_import");
+            return Ok(Some(true));
+        }
+        if self.app_bgm_reset_btn.touch(touch, t) {
+            match dir::clear_appearance_audio("bgm") {
+                Ok(_) => {
+                    crate::scene::BGM_UPDATED.store(true, Ordering::Relaxed);
+                    show_message(tl!("item-app-bgm-reset-done")).ok();
+                }
+                Err(err) => show_error(err),
+            }
+            return Ok(Some(true));
+        }
+        if self.theme_btn.touch(touch, t) {
+            return Ok(Some(false));
+        }
+
+        if self.appearance_import_btn.touch(touch, t) {
+            #[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
+            if let Some(path) = pick_image(&tl!("item-appearance-import")) {
+                match dir::import_appearance("character", &path) {
+                    Ok(()) => {
+                        crate::scene::APPEARANCE_UPDATED.store(true, Ordering::Relaxed);
+                        show_message(tl!("item-appearance-imported")).ok();
+                    }
+                    Err(err) => show_error(err),
+                }
+            }
+            request_mobile_file("appearance_import");
+            return Ok(Some(true));
+        }
+        if self.appearance_reset_btn.touch(touch, t) {
+            match dir::clear_appearance("character") {
+                Ok(_) => {
+                    crate::scene::APPEARANCE_UPDATED.store(true, Ordering::Relaxed);
+                    show_message(tl!("item-appearance-reset-done")).ok();
+                }
+                Err(err) => show_error(err),
+            }
+            return Ok(Some(true));
+        }
+        if self.font_btn.touch(touch, t) {
+            #[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title(tl!("import-font"))
+                .add_filter("font", &["ttf", "otf", "ttc"])
+                .pick_file()
+            {
+                match dir::import_font(&path) {
+                    Ok(_) => {
+                        self.has_custom_font = true;
+                        show_message(tl!("font-imported")).ok();
+                    }
+                    Err(err) => show_error(err.context(tl!("font-import-failed"))),
+                }
+            }
+            request_mobile_file("font_import");
+            return Ok(Some(true));
+        }
+        if self.font_reset_btn.touch(touch, t) {
+            match dir::reset_font() {
+                Ok(()) => {
+                    self.has_custom_font = false;
+                    show_message(tl!("font-reset-done")).ok();
+                }
+                Err(err) => show_error(err),
+            }
+            return Ok(Some(true));
+        }
+
+        #[cfg(all(any(target_os = "windows", target_os = "linux"), not(target_env = "ohos")))]
+        if self.fullscreen_btn.touch(touch, t) {
+            config.fullscreen_mode ^= true;
+
+            macroquad::window::set_fullscreen(config.fullscreen_mode);
+
+            return Ok(Some(true));
+        }
+
+        if self.cache_btn.touch(touch, t) {
+            fs::remove_dir_all(dir::cache()?)?;
+            #[cfg(target_os = "android")]
+            prpr::ext::clear_android_diagnostic_logs()?;
+            self.update_cache_size()?;
+            show_message(tl!("item-cache-cleared")).ok();
+            return Ok(Some(false));
+        }
+        if self.offline_btn.touch(touch, t) {
+            config.offline_mode ^= true;
+            return Ok(Some(true));
+        }
+        if self.server_status_btn.touch(touch, t) {
+            let _ = open_url(&crate::client::status_url());
+            return Ok(Some(true));
+        }
+        if self.api_url_btn.touch(touch, t) {
+            request_input("api_url", InputBox::new().default_text(&config.api_url));
+            return Ok(Some(true));
+        }
+        if self.web_url_btn.touch(touch, t) {
+            request_input("web_url", InputBox::new().default_text(&config.web_url));
+            return Ok(Some(true));
+        }
+        if self.status_url_btn.touch(touch, t) {
+            request_input("status_url", InputBox::new().default_text(&config.status_url));
+            return Ok(Some(true));
+        }
+        #[cfg(not(target_env = "ohos"))]
+        if self.lowq_btn.touch(touch, t) {
+            config.sample_count = if config.sample_count == 1 { 2 } else { 1 };
+            return Ok(Some(true));
+        }
+        if self.prefer_reduced_motion_btn.touch(touch, t) {
+            data.prefer_reduced_motion ^= true;
+            PREFER_REDUCED_MOTION.store(data.prefer_reduced_motion, Ordering::Relaxed);
+            return Ok(Some(true));
+        }
+        if self.insecure_btn.touch(touch, t) {
+            data.accept_invalid_cert ^= true;
+            return Ok(Some(true));
+        }
+        if self.enable_anys_btn.touch(touch, t) {
+            data.enable_anys ^= true;
+            return Ok(Some(true));
+        }
+        if self.anys_gateway_btn.touch(touch, t) {
+            request_input("anys_gateway", InputBox::new().default_text(&data.anys_gateway));
+            return Ok(Some(true));
+        }
+        if self.blacklist_btn.touch(touch, t) {
+            self.next_page = Some(NextPage::Overlay(Box::new(BlacklistPage::new())));
+            return Ok(Some(true));
+        }
+        if self.hud_btn.touch(touch, t) {
+
+            crate::hud::set_edit(true);
+            crate::hud::request_goto(crate::hud::PageId::Home);
+            self.next_page = Some(NextPage::Pop);
+            return Ok(Some(true));
+        }
+        if self.transfer_btn.touch(touch, t) {
+            self.next_page = Some(NextPage::Overlay(Box::new(TransferPage::new())));
+            return Ok(Some(true));
+        }
+        if self.backup_btn.touch(touch, t) {
+            self.next_page = Some(NextPage::Overlay(Box::new(TransferPage::new())));
+            return Ok(Some(true));
+        }
+        if self.plugins_btn.touch(touch, t) {
+            self.next_page = Some(NextPage::Overlay(Box::new(super::plugins::PluginManager::new())));
+            return Ok(Some(false));
+        }
+        if self.reset_settings_btn.touch(touch, t) {
+            confirm_reset_settings();
+            return Ok(Some(true));
+        }
+        Ok(None)
+    }
+
+    pub fn update(&mut self, t: f32) -> Result<bool> {
+
+
+        let cur_lang = get_data().language.clone();
+        if self.theme_lang != cur_lang {
+            self.theme_lang = cur_lang;
+            self.theme_btn.set_options((0..UI_PRESETS.len()).map(ui_preset_name).collect());
+        }
+        self.lang_btn.update(t);
+        self.theme_btn.update(t);
+        if self.theme_btn.changed() {
+            let (accent, surface) = UI_PRESETS[self.theme_btn.selected()];
+            let config = &mut get_data_mut().config;
+            config.ui_accent = format!("{accent:06x}");
+            config.ui_surface = format!("{surface:06x}");
+            config.apply_ui_colors();
+            return Ok(true);
+        }
+
+        #[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))]
+        if let Some((id, file)) = prpr::scene::take_file() {
+            match id.as_str() {
+                "icon_import" => match dir::import_appearance("icon", std::path::Path::new(&file)) {
+                    Ok(()) => {
+                        show_message(tl!("item-app-icon-imported")).ok();
+                    }
+                    Err(err) => show_error(err),
+                },
+                "background_import" => match dir::import_appearance("background", std::path::Path::new(&file)) {
+                    Ok(()) => {
+                        crate::scene::BACKGROUND_UPDATED.store(true, Ordering::Relaxed);
+                        show_message(tl!("item-app-bg-imported")).ok();
+                    }
+                    Err(err) => show_error(err),
+                },
+                "bgm_import" => match dir::import_appearance_audio("bgm", std::path::Path::new(&file)) {
+                    Ok(()) => {
+                        crate::scene::BGM_UPDATED.store(true, Ordering::Relaxed);
+                        show_message(tl!("item-app-bgm-imported")).ok();
+                    }
+                    Err(err) => show_error(err),
+                },
+                "appearance_import" => match dir::import_appearance("character", std::path::Path::new(&file)) {
+                    Ok(()) => {
+                        crate::scene::APPEARANCE_UPDATED.store(true, Ordering::Relaxed);
+                        show_message(tl!("item-appearance-imported")).ok();
+                    }
+                    Err(err) => show_error(err),
+                },
+                "font_import" => match dir::import_font(std::path::Path::new(&file)) {
+                    Ok(_) => {
+                        self.has_custom_font = true;
+                        show_message(tl!("font-imported")).ok();
+                    }
+                    Err(err) => show_error(err.context(tl!("font-import-failed"))),
+                },
+                _ => prpr::scene::return_file(id, file),
+            }
+        }
+        let data = get_data_mut();
+        if self.lang_btn.changed() {
+            data.language = Some(LANG_IDENTS[self.lang_btn.selected()].to_string());
+            sync_data();
+            return Ok(true);
+        }
+        if let Some((id, text)) = take_input() {
+            if matches!(id.as_str(), "api_url" | "web_url" | "status_url") {
+                let text = text.trim().trim_end_matches('/').to_owned();
+
+                let valid = text.is_empty() || ((text.starts_with("http://") || text.starts_with("https://")) && Url::parse(&text).is_ok());
+                if !valid {
+                    show_error(anyhow::anyhow!("{}", tl!("item-url-invalid")));
+                    return Ok(false);
+                }
+                match id.as_str() {
+                    "api_url" => data.config.api_url = text,
+                    "web_url" => data.config.web_url = text,
+                    _ => data.config.status_url = text,
+                }
+                return Ok(true);
+            } else if id == "anys_gateway" {
+                if let Err(err) = Url::parse(&text) {
+                    show_error(anyhow::Error::new(err).context(tl!("item-anys-gateway-invalid")));
+                    return Ok(false);
+                } else {
+                    data.anys_gateway = text.trim_end_matches('/').to_string();
+                    return Ok(true);
+                }
+            } else {
+                return_input(id, text);
+            }
+        }
+        if let Some(task) = &mut self.cache_task {
+            if let Some(size) = task.take() {
+                self.cache_size = size.ok();
+                self.cache_task = None;
+            }
+        }
+        Ok(false)
+    }
+
+    pub fn render(&mut self, ui: &mut Ui, r: Rect, t: f32) -> (f32, f32) {
+        let w = r.w;
+        let mut h = 0.;
+        macro_rules! item {
+            ($($b:tt)*) => {{
+                $($b)*
+                ui.dy(item_row_h());
+                h += item_row_h();
+            }}
+        }
+        let rr = right_rect(w);
+
+        let data = get_data();
+        let config = &data.config;
+        item! {
+            let rt = render_title(ui, tl!("item-lang"), None);
+            let w = 0.06;
+            let r = Rect::new(rt + 0.01, (item_row_h() - w) / 2., w, w);
+            ui.fill_rect(r, (*self.icon_lang, r));
+            self.lang_btn.render(ui, rr, t);
+        }
+
+        item! {
+            render_title(ui, tl!("item-app-icon"), Some(tl!("item-app-icon-sub")));
+            self.app_icon_btn.render_text(ui, rr, t, tl!("item-appearance-import-btn"), 0.5, true);
+        }
+        item! {
+            render_title(ui, tl!("item-app-icon-reset"), None);
+            self.app_icon_reset_btn.render_text(ui, rr, t, tl!("font-reset-btn"), 0.5, false);
+        }
+        item! {
+            render_title(ui, tl!("item-app-bg"), Some(tl!("item-app-bg-sub")));
+            self.app_bg_btn.render_text(ui, rr, t, tl!("item-appearance-import-btn"), 0.5, true);
+        }
+        item! {
+            render_title(ui, tl!("item-app-bg-reset"), None);
+            self.app_bg_reset_btn.render_text(ui, rr, t, tl!("font-reset-btn"), 0.5, false);
+        }
+        item! {
+            render_title(ui, tl!("item-app-bgm"), Some(tl!("item-app-bgm-sub")));
+            self.app_bgm_btn.render_text(ui, rr, t, tl!("item-appearance-import-btn"), 0.5, true);
+        }
+        item! {
+            render_title(ui, tl!("item-app-bgm-reset"), None);
+            self.app_bgm_reset_btn.render_text(ui, rr, t, tl!("font-reset-btn"), 0.5, false);
+        }
+        item! {
+            render_title(ui, tl!("item-appearance-import"), Some(tl!("item-appearance-import-sub")));
+            self.appearance_import_btn.render_text(ui, rr, t, tl!("item-appearance-import-btn"), 0.5, true);
+        }
+        item! {
+            render_title(ui, tl!("item-appearance-reset"), None);
+            self.appearance_reset_btn.render_text(ui, rr, t, tl!("font-reset-btn"), 0.5, false);
+        }
+        item! {
+            render_title(ui, tl!("item-font"), Some(tl!("item-font-sub")));
+            self.font_btn.render_text(ui, rr, t, tl!("import-font"), 0.5, self.has_custom_font);
+        }
+        item! {
+            render_title(ui, tl!("item-font-reset"), Some(tl!("item-font-reset-sub")));
+            self.font_reset_btn.render_text(ui, rr, t, tl!("font-reset-btn"), 0.5, false);
+        }
+        item! {
+            render_title(ui, tl!("item-ui-theme"), Some(tl!("item-ui-theme-sub")));
+            self.theme_btn.render(ui, rr, t);
+        }
+
+        #[cfg(all(any(target_os = "windows", target_os = "linux"), not(target_env = "ohos")))]
+        item! {
+            render_title(ui, tl!("item-fullscreen"), None);
+            render_switch(ui, rr, t, &mut self.fullscreen_btn, config.fullscreen_mode);
+        }
+
+        item! {
+            render_title(ui, tl!("item-offline"), Some(tl!("item-offline-sub")));
+            render_switch(ui, rr, t, &mut self.offline_btn, config.offline_mode);
+        }
+        item! {
+            render_title(ui, tl!("item-server-status"), Some(tl!("item-server-status-sub")));
+            self.server_status_btn.render_text(ui, rr, t, tl!("check-status"), 0.5, true);
+        }
+        item! {
+            render_title(ui, tl!("item-api-url"), Some(tl!("item-api-url-sub")));
+
+            let shown = if config.api_url.is_empty() {
+                Cow::Borrowed(crate::client::DEFAULT_API_URL)
+            } else {
+                Cow::Owned(config.api_url.clone())
+            };
+            self.api_url_btn.render_text(ui, rr, t, shown, 0.4, false);
+        }
+        item! {
+            render_title(ui, tl!("item-web-url"), Some(tl!("item-web-url-sub")));
+            let shown = if config.web_url.is_empty() {
+                Cow::Borrowed(crate::client::DEFAULT_WEB_URL)
+            } else {
+                Cow::Owned(config.web_url.clone())
+            };
+            self.web_url_btn.render_text(ui, rr, t, shown, 0.4, false);
+        }
+        item! {
+            render_title(ui, tl!("item-status-url"), Some(tl!("item-status-url-sub")));
+            let shown = if config.status_url.is_empty() {
+                Cow::Borrowed(crate::client::DEFAULT_STATUS_URL)
+            } else {
+                Cow::Owned(config.status_url.clone())
+            };
+            self.status_url_btn.render_text(ui, rr, t, shown, 0.4, false);
+        }
+        item! {
+            render_title(ui, tl!("item-prefer-reduced-motion"), Some(tl!("item-prefer-reduced-motion-sub")));
+            render_switch(ui, rr, t, &mut self.prefer_reduced_motion_btn, data.prefer_reduced_motion);
+        }
+        #[cfg(not(target_env = "ohos"))]
+        item! {
+            render_title(ui, tl!("item-lowq"), Some(tl!("item-lowq-sub")));
+            render_switch(ui, rr, t, &mut self.lowq_btn, config.sample_count == 1);
+        }
+        item! {
+            let cache_size = if let Some(size) = self.cache_size {
+                Cow::Owned(tl!("item-cache-size", "size" => ByteSize(size).to_string()))
+            } else {
+                tl!("item-cache-size-loading")
+            };
+            render_title(ui, tl!("item-clear-cache"), Some(cache_size));
+            self.cache_btn.render_text(ui, rr, t, tl!("item-clear-cache-btn"), 0.5, true);
+        }
+        #[cfg(target_os = "android")]
+        item! {
+            render_title(ui, tl!("item-android-logs"), Some(tl!("item-android-logs-sub")));
+        }
+        ui.dy(0.04);
+        h += 0.04;
+        item! {
+            render_title(ui, tl!("item-insecure"), Some(tl!("item-insecure-sub")));
+            render_switch(ui, rr, t, &mut self.insecure_btn, data.accept_invalid_cert);
+        }
+        item! {
+            render_title(ui, tl!("item-enable-anys"), Some(tl!("item-enable-anys-sub")));
+            render_switch(ui, rr, t, &mut self.enable_anys_btn, data.enable_anys);
+        }
+        item! {
+            render_title(ui, tl!("item-anys-gateway"), Some(tl!("item-anys-gateway-sub")));
+            self.anys_gateway_btn.render_text(ui, rr, t, &data.anys_gateway, 0.4, false);
+        }
+        item! {
+            render_title(ui, tl!("item-blacklist"), Some(tl!("item-blacklist-sub")));
+            self.blacklist_btn.render_text(ui, rr, t, tl!("item-blacklist-open"), 0.5, false);
+        }
+        item! {
+            render_title(ui, tl!("item-hud"), Some(tl!("item-hud-sub")));
+            self.hud_btn.render_text(ui, rr, t, tl!("item-hud-open"), 0.5, false);
+        }
+        item! {
+            render_title(ui, tl!("item-transfer"), Some(tl!("item-transfer-sub")));
+            self.transfer_btn.render_text(ui, rr, t, tl!("transfer-open"), 0.5, false);
+        }
+        item! {
+            render_title(ui, tl!("item-backup"), Some(tl!("item-backup-sub")));
+            self.backup_btn.render_text(ui, rr, t, tl!("backup-open"), 0.5, false);
+        }
+        item! {
+            render_title(ui, tl!("plugins-settings"), Some(tl!("plugins-settings-sub")));
+            self.plugins_btn.render_text(ui, rr, t, tl!("judgement-open"), 0.42, false);
+        }
+        item! {
+            render_title(ui, tl!("item-reset-settings"), Some(tl!("item-reset-settings-sub")));
+            self.reset_settings_btn.render_text(ui, rr, t, tl!("item-reset-settings-btn"), 0.5, false);
+        }
+        self.lang_btn.render_top(ui, t, 1.);
+        self.theme_btn.render_top(ui, t, 1.);
+        (w, h)
+    }
+}
+
+struct AudioList {
+    adjust_btn: DRectButton,
+    music_slider: Slider,
+    sfx_slider: Slider,
+    bgm_slider: Slider,
+    cali_btn: DRectButton,
+    #[cfg(not(target_os = "android"))]
+    preferred_sample_rate_btn: DRectButton,
+    #[cfg(target_env = "ohos")]
+    audio_buffer_size_btn: DRectButton,
+    cali_task: LocalTask<Result<OffsetPage>>,
+    next_page: Option<NextPage>,
+}
+
+impl AudioList {
+    pub fn new() -> Self {
+        Self {
+            adjust_btn: DRectButton::new(),
+            music_slider: Slider::new(0.0..2.0, 0.05),
+            sfx_slider: Slider::new(0.0..2.0, 0.05),
+            bgm_slider: Slider::new(0.0..2.0, 0.05),
+            cali_btn: DRectButton::new(),
+            #[cfg(not(target_os = "android"))]
+            preferred_sample_rate_btn: DRectButton::new(),
+            #[cfg(target_env = "ohos")]
+            audio_buffer_size_btn: DRectButton::new(),
+
+            cali_task: None,
+            next_page: None,
+        }
+    }
+
+    pub fn top_touch(&mut self, _touch: &Touch, _t: f32) -> bool {
+        false
+    }
+
+    pub fn touch(&mut self, touch: &Touch, t: f32) -> Result<Option<bool>> {
+        let data = get_data_mut();
+        let config = &mut data.config;
+        if self.adjust_btn.touch(touch, t) {
+            config.adjust_time ^= true;
+            return Ok(Some(true));
+        }
+        if let wt @ Some(_) = self.music_slider.touch(touch, t, &mut config.volume_music) {
+            return Ok(wt);
+        }
+        if let wt @ Some(_) = self.sfx_slider.touch(touch, t, &mut config.volume_sfx) {
+            UI_SFX_VOLUME.store(config.volume_sfx.to_bits(), Ordering::Relaxed);
+            return Ok(wt);
+        }
+        let old = config.volume_bgm;
+        if let wt @ Some(_) = self.bgm_slider.touch(touch, t, &mut config.volume_bgm) {
+            if (config.volume_bgm - old).abs() > 0.001 {
+                BGM_VOLUME_UPDATED.store(true, Ordering::Relaxed);
+            }
+            return Ok(wt);
+        }
+        if self.cali_btn.touch(touch, t) {
+            self.cali_task = Some(Box::pin(OffsetPage::new()));
+            return Ok(Some(false));
+        }
+        #[cfg(not(target_os = "android"))]
+        if self.preferred_sample_rate_btn.touch(touch, t) {
+            let options = [None, Some(44100), Some(48000), Some(88200), Some(96000), Some(192000)];
+            let current = config.preferred_sample_rate;
+            let selected = options.iter().position(|&r| r == current).unwrap_or(0);
+            config.preferred_sample_rate = options[(selected + 1) % options.len()];
+            return Ok(Some(true));
+        }
+        #[cfg(target_env = "ohos")]
+        if self.audio_buffer_size_btn.touch(touch, t) {
+            let options = [128u32, 256u32, 512u32];
+            let current = config.audio_buffer_size.unwrap_or(256);
+            let selected = options.iter().position(|&r| r == current).unwrap_or(1);
+            config.audio_buffer_size = Some(options[(selected + 1) % options.len()]);
+            return Ok(Some(true));
+        }
+        Ok(None)
+    }
+
+    pub fn update(&mut self, _t: f32) -> Result<bool> {
+        if let Some(task) = &mut self.cali_task {
+            if let Some(res) = poll_future(task.as_mut()) {
+                match res {
+                    Err(err) => show_error(err.context(tl!("load-cali-failed"))),
+                    Ok(page) => {
+                        self.next_page = Some(NextPage::Overlay(Box::new(page)));
+                    }
+                }
+                self.cali_task = None;
+            }
+        }
+        Ok(false)
+    }
+
+    pub fn render(&mut self, ui: &mut Ui, r: Rect, t: f32) -> (f32, f32) {
+        let w = r.w;
+        let mut h = 0.;
+        macro_rules! item {
+            ($($b:tt)*) => {{
+                $($b)*
+                ui.dy(item_row_h());
+                h += item_row_h();
+            }}
+        }
+        let rr = right_rect(w);
+
+        let data = get_data();
+        let config = &data.config;
+        item! {
+            render_title(ui, tl!("item-adjust"), Some(tl!("item-adjust-sub")));
+            render_switch(ui, rr, t, &mut self.adjust_btn, config.adjust_time);
+        }
+        item! {
+            render_title(ui, tl!("item-music"), None);
+            self.music_slider.render(ui, rr, t, config.volume_music, format!("{:.2}", config.volume_music));
+        }
+        item! {
+            render_title(ui, tl!("item-sfx"), None);
+            self.sfx_slider.render(ui, rr, t, config.volume_sfx, format!("{:.2}", config.volume_sfx));
+        }
+        item! {
+            render_title(ui, tl!("item-bgm"), None);
+            self.bgm_slider.render(ui, rr, t, config.volume_bgm, format!("{:.2}", config.volume_bgm));
+        }
+        item! {
+            render_title(ui, tl!("item-cali"), None);
+            self.cali_btn.render_text(ui, rr, t, format!("{:.0}ms", config.offset * 1000.), 0.5, true);
+        }
+        #[cfg(not(target_os = "android"))]
+        item! {
+            render_title(ui, tl!("item-preferred-sample-rate"), None);
+            let text = if let Some(rate) = config.preferred_sample_rate {
+                format!("{} Hz", rate)
+            } else {
+                tl!("preferred-sample-rate-default").to_string()
+            };
+            self.preferred_sample_rate_btn.render_text(ui, rr, t, text, 0.5, false);
+        }
+        #[cfg(target_env = "ohos")]
+        item! {
+            render_title(ui, tl!("item-audio-buffer-size"), None);
+            let buf_size = config.audio_buffer_size.unwrap_or(256);
+            self.audio_buffer_size_btn.render_text(ui, rr, t, format!("{}", buf_size), 0.5, false);
+        }
+        (w, h)
+    }
+
+    pub fn next_page(&mut self) -> Option<NextPage> {
+        self.next_page.take()
+    }
+}
+
+struct ChartList {
+    show_acc_btn: DRectButton,
+    show_judgement_details_btn: DRectButton,
+    show_perfect_combo_btn: DRectButton,
+    ap_fc_indicator_btn: DRectButton,
+    show_avg_fps_btn: DRectButton,
+    dc_pause_btn: DRectButton,
+    dhint_btn: DRectButton,
+    opt_btn: DRectButton,
+    block_simple_btn: DRectButton,
+    shader_pre_render_btn: DRectButton,
+    use_keyboard_btn: DRectButton,
+    speed_slider: Slider,
+    size_slider: Slider,
+
+    flow_speed_slider: Slider,
+
+    fade_strength_slider: Slider,
+
+    custom_aspect_btn: DRectButton,
+
+    aspect_btn: DRectButton,
+
+    offset_indicator_btn: DRectButton,
+    hp_mode_btn: DRectButton,
+    hp_amount_slider: Slider,
+    hp_width_slider: Slider,
+    hp_height_slider: Slider,
+    hp_scale_slider: Slider,
+    hp_color_btn: DRectButton,
+    combo_text_btn: DRectButton,
+    judge_chart_btn: DRectButton,
+    judgement_btn: DRectButton,
+    replays_btn: DRectButton,
+    history_btn: DRectButton,
+    next_page: Option<NextPage>,
+}
+
+impl ChartList {
+    pub fn new() -> Self {
+        Self {
+            show_acc_btn: DRectButton::new(),
+            show_judgement_details_btn: DRectButton::new(),
+            show_perfect_combo_btn: DRectButton::new(),
+            ap_fc_indicator_btn: DRectButton::new(),
+            show_avg_fps_btn: DRectButton::new(),
+            dc_pause_btn: DRectButton::new(),
+            dhint_btn: DRectButton::new(),
+            opt_btn: DRectButton::new(),
+            block_simple_btn: DRectButton::new(),
+            shader_pre_render_btn: DRectButton::new(),
+            use_keyboard_btn: DRectButton::new(),
+            speed_slider: Slider::new(if cfg!(flash) { 1.0..2.0 } else { 0.5..2.0 }, 0.01),
+            size_slider: Slider::new(0.8..1.2, 0.005),
+            flow_speed_slider: Slider::new(0.5..4.0, 0.01),
+            fade_strength_slider: Slider::new(0.0..1.0, 0.05),
+            custom_aspect_btn: DRectButton::new(),
+            aspect_btn: DRectButton::new(),
+            offset_indicator_btn: DRectButton::new(),
+            hp_mode_btn: DRectButton::new(),
+            hp_amount_slider: Slider::new(0.2..3.0, 0.1),
+            hp_width_slider: Slider::new(0.1..1.0, 0.01),
+            hp_height_slider: Slider::new(0.5..3.0, 0.1),
+            hp_scale_slider: Slider::new(0.2..3.0, 0.1),
+            hp_color_btn: DRectButton::new(),
+            combo_text_btn: DRectButton::new(),
+            judge_chart_btn: DRectButton::new(),
+            judgement_btn: DRectButton::new(),
+            replays_btn: DRectButton::new(),
+            history_btn: DRectButton::new(),
+            next_page: None,
+        }
+    }
+
+    pub fn top_touch(&mut self, _touch: &Touch, _t: f32) -> bool {
+        false
+    }
+
+    pub fn touch(&mut self, touch: &Touch, t: f32) -> Result<Option<bool>> {
+        let data = get_data_mut();
+        let config = &mut data.config;
+        if self.show_acc_btn.touch(touch, t) {
+            config.show_acc ^= true;
+            return Ok(Some(true));
+        }
+        if self.show_judgement_details_btn.touch(touch, t) {
+            config.show_judgement_details ^= true;
+            return Ok(Some(true));
+        }
+        if self.show_perfect_combo_btn.touch(touch, t) {
+            config.show_perfect_combo ^= true;
+            return Ok(Some(true));
+        }
+        if self.ap_fc_indicator_btn.touch(touch, t) {
+            config.ap_fc_indicator ^= true;
+            return Ok(Some(true));
+        }
+        if self.show_avg_fps_btn.touch(touch, t) {
+            config.show_avg_fps ^= true;
+            return Ok(Some(true));
+        }
+        if self.dc_pause_btn.touch(touch, t) {
+            config.double_click_to_pause ^= true;
+            return Ok(Some(true));
+        }
+        if self.dhint_btn.touch(touch, t) {
+            config.double_hint ^= true;
+            return Ok(Some(true));
+        }
+        if self.opt_btn.touch(touch, t) {
+            config.aggressive ^= true;
+            return Ok(Some(true));
+        }
+        if self.block_simple_btn.touch(touch, t) {
+            config.block_area_simple ^= true;
+            return Ok(Some(true));
+        }
+        if self.shader_pre_render_btn.touch(touch, t) {
+            config.shader_pre_render ^= true;
+            return Ok(Some(true));
+        }
+
+        if !cfg!(flash) && self.use_keyboard_btn.touch(touch, t) {
+            config.use_keyboard ^= true;
+            return Ok(Some(true));
+        }
+        if let wt @ Some(_) = self.speed_slider.touch(touch, t, &mut config.speed) {
+            return Ok(wt);
+        }
+        if let wt @ Some(_) = self.flow_speed_slider.touch(touch, t, &mut config.flow_speed) {
+            return Ok(wt);
+        }
+        if let wt @ Some(_) = self.fade_strength_slider.touch(touch, t, &mut config.fade_strength) {
+            return Ok(wt);
+        }
+
+        if self.custom_aspect_btn.touch(touch, t) {
+            config.aspect_ratio = if config.aspect_ratio.is_some() { None } else { Some(16. / 9.) };
+            return Ok(Some(true));
+        }
+        if let Some(cur) = config.aspect_ratio {
+            if self.aspect_btn.touch(touch, t) {
+                request_input("aspect_ratio", InputBox::new().default_text(prpr::format_aspect_ratio(cur)));
+                return Ok(Some(true));
+            }
+        }
+        if self.offset_indicator_btn.touch(touch, t) {
+            config.offset_indicator ^= true;
+            return Ok(Some(true));
+        }
+        if let wt @ Some(_) = self.size_slider.touch(touch, t, &mut config.note_scale) {
+            return Ok(wt);
+        }
+        if !cfg!(flash) && self.judgement_btn.touch(touch, t) {
+            self.next_page = Some(NextPage::Overlay(Box::new(JudgementPage::new())));
+            return Ok(Some(false));
+        }
+        if self.replays_btn.touch(touch, t) {
+            self.next_page = Some(NextPage::Overlay(Box::new(super::replays::ReplayManager::new(None, false))));
+            return Ok(Some(false));
+        }
+        if self.combo_text_btn.touch(touch, t) {
+            request_input("combo_text", InputBox::new().default_text(&config.combo_text));
+            return Ok(Some(true));
+        }
+        if self.judge_chart_btn.touch(touch, t) {
+            config.ending_judge_chart ^= true;
+            return Ok(Some(true));
+        }
+        if let wt @ Some(_) = self.hp_scale_slider.touch(touch, t, &mut config.hp_scale) {
+            config.hp_scale = config.hp_scale.clamp(0.2, 3.0);
+            return Ok(wt);
+        }
+        if self.hp_color_btn.touch(touch, t) {
+            config.hp_color = config.hp_color.next();
+            return Ok(Some(true));
+        }
+        if self.history_btn.touch(touch, t) {
+            self.next_page = Some(NextPage::Overlay(Box::new(HistoryPage::new())));
+            return Ok(Some(true));
+        }
+        if self.hp_mode_btn.touch(touch, t) {
+            config.hp_mode ^= true;
+            return Ok(Some(true));
+        }
+        if let wt @ Some(_) = self.hp_amount_slider.touch(touch, t, &mut config.hp_amount) {
+            return Ok(wt);
+        }
+        if let wt @ Some(_) = self.hp_width_slider.touch(touch, t, &mut config.hp_width) {
+            return Ok(wt);
+        }
+        if let wt @ Some(_) = self.hp_height_slider.touch(touch, t, &mut config.hp_height) {
+            return Ok(wt);
+        }
+        Ok(None)
+    }
+
+    pub fn update(&mut self, _t: f32) -> Result<bool> {
+        if let Some((id, text)) = take_input() {
+
+
+
+            if id == "combo_text" {
+                let mut text = text.trim().to_owned();
+                if text.chars().count() > 16 {
+                    text = text.chars().take(16).collect();
+                }
+                get_data_mut().config.combo_text = text;
+                return Ok(true);
+            }
+
+            if id == "aspect_ratio" {
+                return match prpr::parse_aspect_ratio(&text) {
+                    Some(v) => {
+                        get_data_mut().config.aspect_ratio = Some(v);
+                        Ok(true)
+                    }
+                    None => {
+                        show_error(anyhow::anyhow!(tl!("aspect-invalid").into_owned()));
+                        Ok(false)
+                    }
+                };
+            }
+            return_input(id, text);
+        }
+        Ok(false)
+    }
+
+    pub fn render(&mut self, ui: &mut Ui, r: Rect, t: f32) -> (f32, f32) {
+        let w = r.w;
+        let mut h = 0.;
+        macro_rules! item {
+            ($($b:tt)*) => {{
+                $($b)*
+                ui.dy(item_row_h());
+                h += item_row_h();
+            }}
+        }
+        let rr = right_rect(w);
+
+        let data = get_data();
+        let config = &data.config;
+        item! {
+            render_title(ui, tl!("item-show-acc"), None);
+            render_switch(ui, rr, t, &mut self.show_acc_btn, config.show_acc);
+        }
+        item! {
+            render_title(ui, tl!("item-show-judgement-details"), Some(tl!("item-show-judgement-details-sub")));
+            render_switch(ui, rr, t, &mut self.show_judgement_details_btn, config.show_judgement_details);
+        }
+        item! {
+            render_title(ui, tl!("item-show-perfect-combo"), Some(tl!("item-show-perfect-combo-sub")));
+            render_switch(ui, rr, t, &mut self.show_perfect_combo_btn, config.show_perfect_combo);
+        }
+        item! {
+            render_title(ui, tl!("item-ap-fc-indicator"), Some(tl!("item-ap-fc-indicator-sub")));
+            render_switch(ui, rr, t, &mut self.ap_fc_indicator_btn, config.ap_fc_indicator);
+        }
+        item! {
+            render_title(ui, tl!("item-show-avg-fps"), Some(tl!("item-show-avg-fps-sub")));
+            render_switch(ui, rr, t, &mut self.show_avg_fps_btn, config.show_avg_fps);
+        }
+        item! {
+            render_title(ui, tl!("item-dc-pause"), None);
+            render_switch(ui, rr, t, &mut self.dc_pause_btn, config.double_click_to_pause);
+        }
+        item! {
+            render_title(ui, tl!("item-dhint"), Some(tl!("item-dhint-sub")));
+            render_switch(ui, rr, t, &mut self.dhint_btn, config.double_hint);
+        }
+        item! {
+            render_title(ui, tl!("item-opt"), Some(tl!("item-opt-sub")));
+            render_switch(ui, rr, t, &mut self.opt_btn, config.aggressive);
+        }
+        item! {
+            render_title(ui, tl!("item-block-simple"), Some(tl!("item-block-simple-sub")));
+            render_switch(ui, rr, t, &mut self.block_simple_btn, config.block_area_simple);
+        }
+        item! {
+            render_title(ui, tl!("item-shader-pre-render"), Some(tl!("item-shader-pre-render-sub")));
+            render_switch(ui, rr, t, &mut self.shader_pre_render_btn, config.shader_pre_render);
+        }
+
+        if !cfg!(flash) {
+            item! {
+                render_title(ui, tl!("item-use-keyboard"), Some(tl!("item-use-keyboard-sub")));
+                render_switch(ui, rr, t, &mut self.use_keyboard_btn, config.use_keyboard);
+            }
+        }
+        item! {
+            render_title(ui, tl!("item-speed"), None);
+            self.speed_slider.render(ui, rr, t, config.speed, format!("{:.2}", config.speed));
+        }
+        item! {
+            render_title(ui, tl!("item-flow-speed"), Some(tl!("item-flow-speed-sub")));
+            self.flow_speed_slider.render(ui, rr, t, config.flow_speed, format!("{:.2}x", config.flow_speed));
+        }
+        item! {
+            render_title(ui, tl!("item-fade-strength"), Some(tl!("item-fade-strength-sub")));
+            let label = if config.fade_strength <= 0. {
+                tl!("aspect-official").into_owned()
+            } else {
+                format!("{:.0}%", config.fade_strength * 100.)
+            };
+            self.fade_strength_slider.render(ui, rr, t, config.fade_strength, label);
+        }
+        item! {
+            render_title(ui, tl!("item-note-size"), None);
+            self.size_slider.render(ui, rr, t, config.note_scale, format!("{:.3}", config.note_scale));
+        }
+        item! {
+            render_title(ui, tl!("item-custom-aspect"), Some(tl!("item-custom-aspect-sub")));
+            render_switch(ui, rr, t, &mut self.custom_aspect_btn, config.aspect_ratio.is_some());
+        }
+        if let Some(cur) = config.aspect_ratio {
+            item! {
+                render_title(ui, tl!("item-aspect-ratio"), Some(tl!("item-aspect-ratio-sub")));
+                self.aspect_btn
+                    .render_text(ui, rr, t, prpr::format_aspect_ratio(cur), 0.5, false);
+            }
+        }
+        item! {
+            render_title(ui, tl!("item-offset-indicator"), Some(tl!("item-offset-indicator-sub")));
+            render_switch(ui, rr, t, &mut self.offset_indicator_btn, config.offset_indicator);
+        }
+        if !cfg!(flash) {
+            item! {
+                render_title(ui, tl!("judgement-settings"), Some(tl!("judgement-settings-sub")));
+                self.judgement_btn.render_text(ui, rr, t, tl!("judgement-open"), 0.42, false);
+            }
+        }
+        item! {
+            render_title(ui, tl!("replays-settings"), Some(tl!("replays-settings-sub")));
+            self.replays_btn.render_text(ui, rr, t, tl!("judgement-open"), 0.42, false);
+        }
+        h += 0.04;
+        item! {
+            render_title(ui, tl!("item-hp-mode"), Some(tl!("item-hp-mode-sub")));
+            render_switch(ui, rr, t, &mut self.hp_mode_btn, config.hp_mode);
+        }
+        item! {
+            render_title(ui, tl!("item-hp-amount"), None);
+            self.hp_amount_slider.render(ui, rr, t, config.hp_amount, format!("{:.1}x", config.hp_amount));
+        }
+        item! {
+            render_title(ui, tl!("item-hp-width"), None);
+            self.hp_width_slider.render(ui, rr, t, config.hp_width, format!("{:.2}", config.hp_width));
+        }
+        item! {
+            render_title(ui, tl!("item-hp-height"), None);
+            self.hp_height_slider.render(ui, rr, t, config.hp_height, format!("{:.1}x", config.hp_height));
+        }
+        h += 0.04;
+        item! {
+            render_title(ui, tl!("item-combo-text"), Some(tl!("item-combo-text-sub")));
+            let label = if config.combo_text.is_empty() {
+                tl!("combo-text-default").into_owned()
+            } else {
+                config.combo_text.clone()
+            };
+            self.combo_text_btn.render_text(ui, rr, t, label, 0.5, false);
+        }
+        item! {
+            render_title(ui, tl!("item-judge-chart"), Some(tl!("item-judge-chart-sub")));
+            render_switch(ui, rr, t, &mut self.judge_chart_btn, config.ending_judge_chart);
+        }
+        item! {
+            render_title(ui, tl!("item-hp-scale"), None);
+            self.hp_scale_slider.render(ui, rr, t, config.hp_scale, format!("{:.1}x", config.hp_scale));
+        }
+        item! {
+            render_title(ui, tl!("item-hp-color"), None);
+
+            self.hp_color_btn.render_text(ui, rr, t, "", 0.5, false);
+            let (cr, cg, cb) = config.hp_color.rgb();
+
+            ui.fill_rect(rr.feather(-0.012), Color::new(cr, cg, cb, 0.95));
+        }
+        h += 0.04;
+        item! {
+            render_title(ui, tl!("item-history"), Some(tl!("item-history-sub")));
+            self.history_btn.render_text(ui, rr, t, tl!("item-history-open"), 0.5, false);
+        }
+        (w, h)
+    }
+}
+
+impl ChartList {
+    pub fn next_page(&mut self) -> Option<NextPage> {
+        self.next_page.take()
+    }
+}
+
+struct DebugList {
+    tools: [DRectButton; 2],
+    next_page: Option<NextPage>,
+    sections: [DRectButton; 3],
+    section_open: [bool; 3],
+    #[cfg(target_os = "windows")]
+    desktop_fps_btn: ChooseButton,
+    #[cfg(target_os = "windows")]
+    desktop_fps_lang: Option<String>,
+    chart_debug_btn: DRectButton,
+    chart_debug_line_btn: DRectButton,
+    chart_debug_note_btn: DRectButton,
+    touch_debug_btn: DRectButton,
+    touch_color_btn: DRectButton,
+    touch_color_reset: DRectButton,
+    picker: Option<ColorPicker>,
+    dirty: bool,
+    touch_alpha_slider: Slider,
+    touch_size_slider: Slider,
+    show_fps_btn: DRectButton,
+    fps_position_btn: DRectButton,
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    refresh_rate_btn: DRectButton,
+}
+
+impl DebugList {
+    pub fn new() -> Self {
+        Self {
+            tools: std::array::from_fn(|_| DRectButton::new()),
+            next_page: None,
+            sections: std::array::from_fn(|_| DRectButton::new()),
+            section_open: [true; 3],
+            #[cfg(target_os = "windows")]
+            desktop_fps_btn: ChooseButton::new().with_compact_popup().with_options(Self::fps_options()).with_selected(
+                DESKTOP_FPS_LIMITS
+                    .iter()
+                    .position(|rate| *rate == get_data().config.desktop_fps_limit)
+                    .unwrap_or(0),
+            ),
+            #[cfg(target_os = "windows")]
+            desktop_fps_lang: get_data().language.clone(),
+            chart_debug_btn: DRectButton::new(),
+            chart_debug_line_btn: DRectButton::new(),
+            chart_debug_note_btn: DRectButton::new(),
+            touch_debug_btn: DRectButton::new(),
+            touch_color_btn: DRectButton::new(),
+            touch_color_reset: DRectButton::new(),
+            picker: None,
+            dirty: false,
+            touch_alpha_slider: Slider::new(0.05..1.0, 0.05),
+            touch_size_slider: Slider::new(0.01..0.15, 0.005),
+            show_fps_btn: DRectButton::new(),
+            fps_position_btn: DRectButton::new(),
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            refresh_rate_btn: DRectButton::new(),
+        }
+    }
+
+    pub fn top_touch(&mut self, _touch: &Touch, _t: f32) -> bool {
+        if let Some(picker) = &mut self.picker {
+            if let Some(action) = picker.touch(_touch, _t) {
+                if let ColorAction::Apply(Some(color)) = action {
+                    get_data_mut().config.touch_point_color = color;
+                    self.dirty = true;
+                }
+                self.picker = None;
+            }
+            return true;
+        }
+        #[cfg(target_os = "windows")]
+        if self.desktop_fps_btn.top_touch(_touch, _t) {
+            return true;
+        }
+        false
+    }
+
+    #[cfg(target_os = "windows")]
+    fn fps_options() -> Vec<String> {
+        DESKTOP_FPS_LIMITS
+            .iter()
+            .map(|rate| {
+                if *rate == 0 {
+                    tl!("item-desktop-fps-auto").into_owned()
+                } else {
+                    format!("{rate} FPS")
+                }
+            })
+            .collect()
+    }
+
+    pub fn touch(&mut self, touch: &Touch, t: f32) -> Result<Option<bool>> {
+        for (i, b) in self.tools.iter_mut().enumerate() {
+            if b.touch(touch, t) {
+                self.next_page = Some(NextPage::Overlay(Box::new(crate::page::tools::ToolsPage::new(i == 1))));
+                return Ok(Some(false));
+            }
+        }
+        for (index, button) in self.sections.iter_mut().enumerate() {
+            if button.touch(touch, t) {
+                self.section_open[index] ^= true;
+                return Ok(Some(false));
+            }
+        }
+        let data = get_data_mut();
+        let config = &mut data.config;
+        #[cfg(target_os = "windows")]
+        if self.section_open[1] && self.desktop_fps_btn.touch(touch, t) {
+            return Ok(Some(false));
+        }
+        if self.section_open[0] && self.chart_debug_btn.touch(touch, t) {
+            config.chart_debug ^= true;
+            return Ok(Some(true));
+        }
+        if self.section_open[0] && self.chart_debug_line_btn.touch(touch, t) {
+            config.chart_debug_line ^= true;
+            return Ok(Some(true));
+        }
+        if self.section_open[0] && self.chart_debug_note_btn.touch(touch, t) {
+            config.chart_debug_note ^= true;
+            return Ok(Some(true));
+        }
+        if self.section_open[1] && self.fps_position_btn.touch(touch, t) {
+            config.fps_position = (config.fps_position.min(5) + 1) % 6;
+            prpr::ui::FPS_POSITION.store(config.fps_position as u32, Ordering::Relaxed);
+            return Ok(Some(true));
+        }
+        if self.section_open[1] && self.show_fps_btn.touch(touch, t) {
+            config.show_fps ^= true;
+
+            prpr::ui::SHOW_FPS.store(config.show_fps, Ordering::Relaxed);
+            return Ok(Some(true));
+        }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        if self.section_open[1] && self.refresh_rate_btn.touch(touch, t) {
+            let selected = REFRESH_RATES.iter().position(|rate| *rate == config.preferred_refresh_rate).unwrap_or(0);
+            config.preferred_refresh_rate = REFRESH_RATES[(selected + 1) % REFRESH_RATES.len()];
+            crate::set_refresh_rate(config.preferred_refresh_rate)?;
+            return Ok(Some(true));
+        }
+        if self.section_open[2] && self.touch_debug_btn.touch(touch, t) {
+            config.touch_debug ^= true;
+            return Ok(Some(true));
+        }
+        if self.section_open[2] && self.touch_color_btn.touch(touch, t) {
+            self.picker = Some(ColorPicker::new(
+                tl!("item-touch-color").into_owned(),
+                Some(config.touch_point_color),
+                Some(prpr::config::Config::default().touch_point_color),
+                0,
+            ));
+            return Ok(Some(false));
+        }
+        if self.section_open[2] && self.touch_color_reset.touch(touch, t) {
+            config.touch_point_color = prpr::config::Config::default().touch_point_color;
+            return Ok(Some(true));
+        }
+        if let wt @ Some(_) = self.section_open[2]
+            .then(|| self.touch_alpha_slider.touch(touch, t, &mut config.touch_point_alpha))
+            .flatten()
+        {
+            return Ok(wt);
+        }
+        if let wt @ Some(_) = self.section_open[2]
+            .then(|| self.touch_size_slider.touch(touch, t, &mut config.touch_point_size))
+            .flatten()
+        {
+            return Ok(wt);
+        }
+        Ok(None)
+    }
+
+    pub fn update(&mut self, _t: f32) -> Result<bool> {
+        if let Some(picker) = &mut self.picker {
+            picker.update();
+        }
+        if std::mem::take(&mut self.dirty) {
+            return Ok(true);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let language = get_data().language.clone();
+            if self.desktop_fps_lang != language {
+                self.desktop_fps_lang = language;
+                self.desktop_fps_btn.set_options(Self::fps_options());
+            }
+            self.desktop_fps_btn.update(_t);
+            if self.desktop_fps_btn.changed() {
+                get_data_mut().config.desktop_fps_limit = DESKTOP_FPS_LIMITS[self.desktop_fps_btn.selected()];
+                return Ok(true);
+            }
+            self.desktop_fps_btn.set_selected(
+                DESKTOP_FPS_LIMITS
+                    .iter()
+                    .position(|rate| *rate == get_data().config.desktop_fps_limit)
+                    .unwrap_or(0),
+            );
+        }
+        Ok(false)
+    }
+
+    pub fn render_top(&mut self, ui: &mut Ui, t: f32) {
+        if let Some(picker) = &mut self.picker {
+            picker.render(ui, t);
+        }
+    }
+
+    pub fn render(&mut self, ui: &mut Ui, r: Rect, t: f32) -> (f32, f32) {
+        let w = r.w;
+        let mut h = 0.;
+        macro_rules! item {
+            ($($b:tt)*) => {{
+                $($b)*
+                ui.dy(item_row_h());
+                h += item_row_h();
+            }}
+        }
+        let rr = right_rect(w);
+
+        for (i, label) in ["画质设置", "问题诊断"].iter().enumerate() {
+            render_title(ui, *label, None);
+            self.tools[i].render_text(ui, rr, t, "打开", 0.4, false);
+            ui.dy(item_row_h());
+            h += item_row_h();
+        }
+        let data = get_data();
+        let config = &data.config;
+        self.sections[0].render_text(
+            ui,
+            Rect::new(0.04, 0.005, w - 0.08, 0.085),
+            t,
+            format!("{}  {}", if self.section_open[0] { "−" } else { "+" }, tl!("practice-debug-display")),
+            0.4,
+            false,
+        );
+        ui.dy(0.11);
+        h += 0.11;
+        if self.section_open[0] {
+            item! {
+                render_title(ui, tl!("item-chart-debug"), Some(tl!("item-chart-debug-sub")));
+                render_switch(ui, rr, t, &mut self.chart_debug_btn, config.chart_debug);
+            }
+            item! {
+                render_title(ui, tl!("item-debug-line"), Some(tl!("item-debug-line-sub")));
+                render_switch(ui, rr, t, &mut self.chart_debug_line_btn, config.chart_debug_line);
+            }
+            item! {
+                render_title(ui, tl!("item-debug-note"), Some(tl!("item-debug-note-sub")));
+                render_switch(ui, rr, t, &mut self.chart_debug_note_btn, config.chart_debug_note);
+            }
+        }
+        self.sections[1].render_text(
+            ui,
+            Rect::new(0.04, 0.005, w - 0.08, 0.085),
+            t,
+            format!("{}  {}", if self.section_open[1] { "−" } else { "+" }, tl!("practice-debug-performance")),
+            0.4,
+            false,
+        );
+        ui.dy(0.11);
+        h += 0.11;
+        if self.section_open[1] {
+            item! {
+                render_title(ui, tl!("item-show-fps"), Some(tl!("item-show-fps-sub")));
+                render_switch(ui, rr, t, &mut self.show_fps_btn, config.show_fps);
+            }
+            item! {
+                render_title(ui, tl!("item-fps-position"), None);
+                let names = ["fps-top-center", "fps-bottom-center", "fps-top-left", "fps-top-right", "fps-bottom-left", "fps-bottom-right"];
+                self.fps_position_btn.render_text(ui, rr, t, tl!(names[config.fps_position.min(5) as usize]), 0.4, false);
+            }
+            #[cfg(target_os = "windows")]
+            item! {
+                render_title(ui, tl!("item-desktop-fps"), Some(tl!("item-desktop-fps-sub")));
+                self.desktop_fps_btn.render(ui, rr, t);
+            }
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            item! {
+                let max_rate = f32::from_bits(prpr::ui::MAX_DEVICE_REFRESH_RATE.load(Ordering::Relaxed));
+                let subtitle: Cow<'_, str> = if max_rate.is_finite() && max_rate > 0.0 {
+                    Cow::Owned(tl!("item-refresh-rate-max", "rate" => format!("{max_rate:.0}")))
+                } else {
+                    tl!("item-refresh-rate-sub")
+                };
+                render_title(ui, tl!("item-refresh-rate"), Some(subtitle));
+                self.refresh_rate_btn.render_text(ui, rr, t, format!("{} Hz", config.preferred_refresh_rate), 0.5, false);
+            }
+        }
+        self.sections[2].render_text(
+            ui,
+            Rect::new(0.04, 0.005, w - 0.08, 0.085),
+            t,
+            format!("{}  {}", if self.section_open[2] { "−" } else { "+" }, tl!("practice-debug-input")),
+            0.4,
+            false,
+        );
+        ui.dy(0.11);
+        h += 0.11;
+        if self.section_open[2] {
+            item! {
+                render_title(ui, tl!("item-touch-debug"), Some(tl!("item-touch-debug-sub")));
+                render_switch(ui, rr, t, &mut self.touch_debug_btn, config.touch_debug);
+            }
+            item! {
+                render_title(ui, tl!("item-touch-color"), Some(tl!("item-touch-color-sub")));
+                let swatch = Rect::new(rr.x - 0.29, rr.y, 0.26, rr.h);
+                self.touch_color_btn.render_text(ui, swatch, t, format!("#{:06X}", config.touch_point_color), 0.36, false);
+                ui.fill_path(&Rect::new(swatch.x - 0.045, swatch.y + 0.025, 0.03, 0.05).rounded(0.005), Color::from_hex_rgb(config.touch_point_color));
+                self.touch_color_reset.render_text(ui, rr, t, tl!("color-reset"), 0.34, false);
+            }
+            item! {
+                render_title(ui, tl!("item-touch-alpha"), None);
+                self.touch_alpha_slider
+                    .render(ui, rr, t, config.touch_point_alpha, format!("{:.2}", config.touch_point_alpha));
+            }
+            item! {
+                render_title(ui, tl!("item-touch-size"), None);
+                self.touch_size_slider
+                    .render(ui, rr, t, config.touch_point_size, format!("{:.3}", config.touch_point_size));
+            }
+        }
+        #[cfg(target_os = "windows")]
+        self.desktop_fps_btn.render_top(ui, t, 1.);
+        (w, h)
+    }
+}

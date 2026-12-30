@@ -1,0 +1,16 @@
+retry = TEKRAR
+proceed = DEVAM
+new-best = YENİ REKOR
+max-combo = YENİ KOMBO
+accuracy = Doğruluk
+error = Hata
+uploading = Sonuçlar yükleniyor
+uploaded = Sonuç yüklendi
+upload-failed = Yükleme başarısız
+upload-cancel = Yüklemeyi iptal et
+upload-retry = Yeniden dene
+still-uploading = Sonuç yükleniyor, lütfen bekleyin...
+detail = DETAYLAR
+
+apply-offset = Kaymayı uygula
+offset-applied = Önerilen kayma uygulandı

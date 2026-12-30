@@ -1,0 +1,149 @@
+plugins {
+    id 'com.android.application'
+}
+
+def repoRoot = file("${rootProject.projectDir}/..")
+def versions = new groovy.json.JsonSlurper().parse(new File(repoRoot, 'version.json'))
+if (versions.keySet() != ['base_version', 'pro_revision', 'flash_revision', 'build_number'].toSet()
+        || !(versions.base_version instanceof String)
+        || !(versions.base_version ==~ /(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)/)) {
+    throw new GradleException('Invalid version.json schema or base_version')
+}
+['pro_revision', 'flash_revision', 'build_number'].each { key ->
+    if (!(versions[key] instanceof Integer || versions[key] instanceof Long)
+            || versions[key] < 1 || versions[key] > 2100000000) {
+        throw new GradleException("Invalid version.json field: ${key}")
+    }
+}
+def appVersion = "0.9.1"
+def abi = 'arm64-v8a'
+def rustTarget = 'aarch64-linux-android'
+def rustJniLibs = "${project.layout.buildDirectory.get().asFile}/rustJniLibs"
+
+def hostOs = System.getProperty('os.name').toLowerCase()
+def ndkHostTag = hostOs.contains('win') ? 'windows-x86_64' : (hostOs.contains('mac') ? 'darwin-x86_64' : 'linux-x86_64')
+def ndkDir = System.getenv('ANDROID_NDK_HOME') ?: "${System.getenv('ANDROID_HOME')}/ndk/27.2.12479018"
+
+tasks.register('cargoNdkBuild') {
+    group = 'rust'
+    description = '用 cargo-ndk 编译 libphira.so 并准备 jniLibs'
+
+    def outDir = file("${rustJniLibs}/${abi}")
+    inputs.files(fileTree("${repoRoot}/phira/src"), fileTree("${repoRoot}/prpr/src"), fileTree("${repoRoot}/prpr-avc/src"))
+    inputs.file("${repoRoot}/Cargo.lock")
+    inputs.file("${repoRoot}/Cargo.toml")
+    inputs.file("${repoRoot}/version.json")
+    inputs.files(fileTree("${repoRoot}/build_support"), file("${repoRoot}/phira/build.rs"), file("${repoRoot}/prpr-avc/build.rs"))
+    inputs.files(fileTree("${repoRoot}/assets"), fileTree("${repoRoot}/phira/locales"), fileTree("${repoRoot}/prpr/locales"))
+    inputs.files(file("${repoRoot}/phira/Cargo.toml"), file("${repoRoot}/prpr/Cargo.toml"), file("${repoRoot}/prpr-avc/Cargo.toml"), file("${repoRoot}/rust-toolchain.toml"))
+    inputs.property('rustflags', System.getenv('RUSTFLAGS') ?: '')
+    inputs.property('ndkDir', ndkDir)
+
+
+    inputs.property('sourceRevision', providers.exec {
+        workingDir repoRoot
+        commandLine 'git', 'rev-parse', 'HEAD'
+        ignoreExitValue = true
+    }.standardOutput.asText.map { it.trim() ?: 'unknown' })
+    outputs.dir(outDir)
+
+    doLast {
+        outDir.mkdirs()
+        exec {
+            workingDir repoRoot
+            commandLine 'cargo', 'ndk', '-t', abi, '--platform', '26', 'build', '--locked', '--release', '-p', 'phira'
+        }
+        copy {
+            from "${repoRoot}/target/${rustTarget}/release/libphira.so"
+            into outDir
+        }
+        copy {
+            from "${ndkDir}/toolchains/llvm/prebuilt/${ndkHostTag}/sysroot/usr/lib/${rustTarget}/libc++_shared.so"
+            into outDir
+        }
+    }
+}
+
+def signProps = new Properties()
+def signPropsFile = file("${rootProject.projectDir}/keystore.properties")
+if (signPropsFile.exists()) {
+    signPropsFile.withInputStream { signProps.load(it) }
+}
+
+def signStoreFile = System.getenv('PHICHOUS_KEYSTORE_PATH') ?: "${rootProject.projectDir}/phichous.keystore"
+def signStorePassword = System.getenv('PHICHOUS_KEYSTORE_PASSWORD') ?: signProps.getProperty('storePassword')
+def signKeyAlias = System.getenv('PHICHOUS_KEY_ALIAS') ?: signProps.getProperty('keyAlias')
+def signKeyPassword = System.getenv('PHICHOUS_KEY_PASSWORD') ?: signProps.getProperty('keyPassword')
+def hasSigning = signStorePassword && signKeyAlias && signKeyPassword
+
+android {
+    namespace 'com.MilkyApril.Phichous'
+    ndkVersion '27.2.12479018'
+    compileSdk 35
+    buildToolsVersion '35.0.0'
+
+    defaultConfig {
+        applicationId 'com.MilkyApril.Phichous'
+        minSdk 22
+        targetSdk 33
+        versionCode(versions.build_number.intValue())
+        versionName appVersion
+        ndk { abiFilters abi }
+    }
+
+    sourceSets {
+        main {
+
+            assets.srcDirs += ["${repoRoot}/assets"]
+
+            jniLibs.srcDirs += [rustJniLibs]
+        }
+    }
+
+    signingConfigs {
+        release {
+            if (hasSigning) {
+                storeFile file(signStoreFile)
+                storePassword signStorePassword
+                keyAlias signKeyAlias
+                keyPassword signKeyPassword
+
+                storeType 'jks'
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            shrinkResources false
+            if (hasSigning) { signingConfig signingConfigs.release }
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    packaging {
+
+        jniLibs { useLegacyPackaging = true }
+    }
+
+    lint { abortOnError false }
+}
+
+tasks.named('preBuild') { dependsOn 'cargoNdkBuild' }
+
+dependencies {
+
+    implementation 'androidx.startup:startup-runtime:1.1.1'
+    implementation 'org.jetbrains.kotlin:kotlin-stdlib:2.0.21'
+    implementation 'moe.mivik:inputbox:0.1.4'
+
+
+    implementation 'com.google.android.material:material:1.12.0'
+
+    implementation "org.rustls:rustls-platform-verifier:${gradle.ext.rustlsAndroidVersion}"
+}

@@ -1,0 +1,66 @@
+import groovy.json.JsonSlurper
+import org.gradle.api.initialization.resolve.RepositoriesMode
+
+pluginManagement {
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories {
+        google()
+        mavenCentral()
+
+
+
+        maven {
+            url = findCrateBundledProject("inputbox-android")
+        }
+        maven {
+            url = "https://raw.githubusercontent.com/rustls/rustls-platform-verifier/maven-archive/android-release-support/maven/"
+            content { includeGroup "org.rustls" }
+        }
+    }
+}
+
+rootProject.name = "phichous-android"
+include ":app"
+
+gradle.ext.rustlsAndroidVersion = cargoAndroidPackages()
+        .findAll { it.name == 'rustls-platform-verifier-android' }
+        .collect { it.version }
+        .sort { a, b ->
+            def av = a.tokenize('.').collect { it as int }
+            def bv = b.tokenize('.').collect { it as int }
+            for (int i = 0; i < 3; i++) {
+                if (av[i] != bv[i]) return av[i] <=> bv[i]
+            }
+            return 0
+        }.last()
+
+String findCrateBundledProject(String packageName) {
+    def pkg = cargoAndroidPackages().find { it.name == packageName }
+    if (pkg == null) {
+        throw new GradleException("cargo metadata 未找到 crate `${packageName}`，请确认在仓库根目录可正常执行 cargo")
+    }
+    def manifestPath = file(pkg.manifest_path)
+    return new File(manifestPath.parentFile, "maven").path
+}
+
+List cargoAndroidPackages() {
+    if (gradle.ext.has('cargoAndroidPackages')) return gradle.ext.cargoAndroidPackages
+    def dependencyText = providers.exec {
+        commandLine(
+                "cargo", "metadata", "--locked", "--format-version", "1",
+                "--filter-platform", "aarch64-linux-android",
+                "--manifest-path", "${rootDir}/../phira/Cargo.toml"
+        )
+    }.standardOutput.asText.get()
+
+    gradle.ext.cargoAndroidPackages = new JsonSlurper().parseText(dependencyText).packages
+    return gradle.ext.cargoAndroidPackages
+}
